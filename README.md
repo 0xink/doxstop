@@ -66,7 +66,7 @@ It can't:
 - catch a secret that is split, scrambled or encrypted
 - catch a private word spelled differently (`Stefan` will not match `Ștefan`: list both)
 
-Rough edges:
+Rough edges (only the ones I've noticed so far, there are probably more):
 - Files over 50 MB are not scanned, which includes many phone videos. Archives also have size limits.
 - 7z, rar, xz, zstd and bzip2 are not opened.
 - Anything it could not open is listed, but **passes unless you use strict mode**.
@@ -85,6 +85,9 @@ Rough edges:
 ## It watches itself
 This repo has doxstop's own hooks on it, and CI runs it over its own source. The fake secrets in the tests are
 glued together at run time, so it doesn't trip over them.
+
+This was mostly a learning project and I'm still learning. I tried my best with it, so if you spot something I got
+wrong, I'd like to hear about it.
 
 ## Develop
 ```sh
