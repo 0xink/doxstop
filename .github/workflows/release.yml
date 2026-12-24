@@ -1,0 +1,28 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl # statically linked, so it runs on any distribution
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Package
+        run: |
+          name="doxstop-$GITHUB_REF_NAME-x86_64-linux"
+          mkdir "$name"
+          cp "target/$TARGET/release/doxstop" README.md LICENSE "$name"
+          cp vendor/LICENSE-gitleaks "$name"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" doxstop-*.tar.gz doxstop-*.sha256 --title "$GITHUB_REF_NAME" --notes-file .github/release-notes.md

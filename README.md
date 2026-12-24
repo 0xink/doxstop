@@ -19,7 +19,8 @@ private list. It looks inside zip
 files (including `.docx`), gzip, tar, compressed PNG and PDF text, and base64 (including notebook outputs).
 
 ## Setup
-Needs current stable Rust and Git.
+On 64-bit Linux you can download a build from [Releases](https://github.com/0xink/doxstop/releases). To build it
+yourself you need current stable Rust and Git.
 ```sh
 cargo install --git https://github.com/0xink/doxstop
 doxstop init       # creates your private list
