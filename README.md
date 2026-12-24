@@ -49,12 +49,6 @@ generic-api-key docs/example.md
 Neither can silence your private list.
 
 ## How it works
-```mermaid
-flowchart LR
-  A[staged or pushed objects] --> B[unpack in memory] --> C[rules] --> D{found?}
-  D -- yes --> E[stop, show file and line]
-  D -- no --> F[git carries on]
-```
 - **Reads what Git will store**, not the files in your folder. Stage a secret, delete it from the file, and it is
   still caught.
 - **Checks again on push**, one commit at a time, so something added and later deleted is still caught.
