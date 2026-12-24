@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="238" viewBox="0 0 780 238">
+<rect x=".5" y=".5" width="779" height="237" fill="#000" stroke="#fff" stroke-opacity=".35"/>
+<g font-family="JetBrains Mono, ui-monospace, Menlo, Consolas, monospace" font-size="13" fill="#fff" xml:space="preserve">
+<text x="20" y="34" font-weight="bold" style="white-space:pre">$ git commit -m &quot;add notes&quot;</text>
+<text x="20" y="56" font-weight="bold" style="white-space:pre">error: doxstop blocked this: 5 finding(s), 0 not scanned</text>
+<text x="20" y="78" style="white-space:pre">  block  home-path                build.log:1</text>
+<text x="20" y="100" style="white-space:pre">  block  photo-location           clip.mp4</text>
+<text x="20" y="122" style="white-space:pre">  block  generic-api-key          config.py:1</text>
+<text x="20" y="144" style="white-space:pre">  block  github-pat               config.py:1</text>
+<text x="20" y="166" style="white-space:pre">  block  private-word             docs/notes.md:1</text>
+<text x="20" y="188" style="white-space:pre"></text>
+<text x="20" y="210" style="white-space:pre">Fix and stage again. A false alarm can be allowed in .doxstopallow (see the README).</text>
+</g></svg>
