@@ -1,0 +1,28 @@
+[package]
+name = "doxstop"
+version = "0.1.0"
+edition = "2024"
+description = "Git hooks that stop secrets, personal details and photo locations from being committed."
+license = "MIT"
+repository = "https://github.com/0xink/doxstop"
+
+[dependencies]
+aho-corasick = "1"
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+kamadak-exif = "0.6"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+tar = { version = "0.4", default-features = false }
+toml = "1"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

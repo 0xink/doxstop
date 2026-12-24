@@ -1,0 +1,258 @@
+//! Runs every check over files, commit messages and commits.
+
+use crate::git::{self, Change, Objects};
+use crate::location::has_location;
+use crate::personal::{self, Private};
+use crate::report::{Level, Report};
+use crate::secrets::Secrets;
+use crate::unpack::{Limits, Unpacker};
+use anyhow::{Context, Result};
+use regex::Regex;
+use std::collections::HashSet;
+
+/// A repository can silence generic rules in `.doxstopallow`, never your private list.
+const PRIVATE: &str = "private-word";
+const INLINE_ALLOW: &str = "doxstop:allow";
+
+pub struct Scanner {
+    secrets: Secrets,
+    pub private: Private,
+    allow: Vec<(String, Regex)>,
+    limits: Limits,
+    pub report: Report,
+    seen: HashSet<(String, String)>,
+}
+
+/// Lines of `rule-id path-pattern`, where `*` matches anything.
+fn parse_allow(text: &str) -> Vec<(String, Regex)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(char::is_whitespace))
+        .filter_map(|(rule, glob)| {
+            let pattern = format!("^{}$", regex::escape(glob.trim()).replace(r"\*", ".*"));
+            Some((rule.to_string(), Regex::new(&pattern).ok()?))
+        })
+        .collect()
+}
+
+fn load_private() -> Result<Private> {
+    let list = match personal::list_path() {
+        Some(p) => match std::fs::read_to_string(&p) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            // a list that exists but cannot be read must not be silently skipped
+            Err(e) => return Err(e).context("could not read your private list"),
+        },
+        None => String::new(),
+    };
+    let mut derived = Vec::new();
+    if let Ok(home) = std::env::var("HOME")
+        && home.matches('/').count() >= 2
+    {
+        derived.push(home);
+    }
+    // a personal address set globally is one you do not want published
+    if let Ok(email) = git::run(&["config", "--global", "--get", "user.email"])
+        && !personal::emails(&email).is_empty()
+    {
+        derived.push(email.trim().to_string());
+    }
+    Private::new(&list, &derived)
+}
+
+impl Scanner {
+    pub fn new() -> Result<Self> {
+        let allow = std::fs::read_to_string(".doxstopallow").map(|t| parse_allow(&t)).unwrap_or_default();
+        Ok(Self {
+            secrets: Secrets::load()?,
+            private: load_private()?,
+            allow,
+            limits: Limits::default(),
+            report: Report::default(),
+            seen: HashSet::new(),
+        })
+    }
+
+    fn flag(&mut self, level: Level, rule: &str, place: &str, line: Option<usize>) {
+        let file = place.split('!').next().unwrap_or(place);
+        let allowed =
+            rule != PRIVATE && self.allow.iter().any(|(r, p)| r == rule && (p.is_match(place) || p.is_match(file)));
+        if !allowed {
+            self.report.add(level, rule, place, line);
+        }
+    }
+
+    /// Text checks over one view of a file.
+    fn text(&mut self, place: &str, data: &[u8]) {
+        let readable = std::str::from_utf8(data).is_ok() && !data.contains(&0);
+        let text = String::from_utf8_lossy(data);
+        let line_of =
+            |bytes: &[u8], at: usize| readable.then(|| bytes[..at].iter().filter(|&&b| b == b'\n').count() + 1);
+        let allowed_inline = |at: usize| {
+            let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+            text[start..].lines().next().is_some_and(|l| l.contains(INLINE_ALLOW))
+        };
+
+        for (at, _) in self.private.find(&text) {
+            self.flag(Level::Block, PRIVATE, place, line_of(text.as_bytes(), at));
+        }
+        for at in personal::home_paths(&text) {
+            if !allowed_inline(at) {
+                self.flag(Level::Block, "home-path", place, line_of(text.as_bytes(), at));
+            }
+        }
+        if readable {
+            for at in personal::emails(&text) {
+                if !allowed_inline(at) {
+                    self.flag(Level::Warn, "email", place, line_of(text.as_bytes(), at));
+                }
+            }
+        }
+        let hits: Vec<(String, usize)> =
+            self.secrets.find(data, place).into_iter().map(|(id, at)| (id.to_string(), at)).collect();
+        for (id, at) in hits {
+            let start = data[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let end = data[at..].iter().position(|&b| b == b'\n').map_or(data.len(), |i| at + i);
+            if !String::from_utf8_lossy(&data[start..end]).contains(INLINE_ALLOW) {
+                self.flag(Level::Block, &id, place, line_of(data, at));
+            }
+        }
+    }
+
+    /// A file as it would be committed: its name, its bytes and everything packed inside it.
+    pub fn file(&mut self, path: &str, data: Vec<u8>) {
+        if !self.private.find(path).is_empty() {
+            self.flag(Level::Block, PRIVATE, path, None);
+        }
+        let mut unpacker = Unpacker::new(&self.limits);
+        unpacker.add(path.to_string(), data, 0);
+        let (views, skipped) = (unpacker.views, unpacker.skipped);
+        self.report.skipped.extend(skipped);
+        for view in views {
+            if view.place != path && !self.private.find(&view.place).is_empty() {
+                self.flag(Level::Block, PRIVATE, &view.place, None);
+            }
+            if has_location(&view.data) {
+                self.flag(Level::Block, "photo-location", &view.place, None);
+            }
+            self.text(&view.place, &view.data);
+        }
+    }
+
+    fn changes(&mut self, objects: &mut Objects, changes: Vec<Change>) -> Result<()> {
+        for change in changes {
+            if change.submodule {
+                self.report.skipped.push((change.path, "submodule"));
+                continue;
+            }
+            if !self.seen.insert((change.path.clone(), change.oid.clone())) {
+                continue;
+            }
+            match objects.read(&change.oid)?.1 {
+                Some(data) => self.file(&change.path, data),
+                None => self.report.skipped.push((change.path, "file too large")),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn staged(&mut self) -> Result<()> {
+        let mut objects = Objects::open()?;
+        self.changes(&mut objects, git::staged()?)?;
+        // the author and committer are published with every commit
+        for who in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+            if let Ok(ident) = git::run(&["var", who]) {
+                self.text("commit identity", ident.as_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Every file Git tracks or would track, as it is on disk now.
+    pub fn all(&mut self) -> Result<()> {
+        let list = git::run(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+        for path in list.split('\0').filter(|p| !p.is_empty()) {
+            let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+            if meta.is_symlink() {
+                let target = std::fs::read_link(path)?;
+                self.file(path, target.to_string_lossy().into_owned().into_bytes());
+            } else if meta.len() > git::MAX_BLOB {
+                self.report.skipped.push((path.into(), "file too large"));
+            } else if meta.is_file() {
+                self.file(path, std::fs::read(path)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn message(&mut self, file: &str) -> Result<()> {
+        let text = std::fs::read_to_string(file).context("could not read the commit message")?;
+        // `git commit -v` appends the whole diff below a scissors line; comments are dropped by git too
+        let kept: Vec<&str> = text
+            .lines()
+            .take_while(|l| !l.contains("------------------------ >8"))
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        self.text("commit message", kept.join("\n").as_bytes());
+        Ok(())
+    }
+
+    /// `updates` is what git feeds a pre-push hook: `local_ref local_id remote_ref remote_id` per line.
+    pub fn push(&mut self, remote: &str, updates: &str) -> Result<()> {
+        let mut objects = Objects::open()?;
+        for update in updates.lines() {
+            let [_, local, remote_ref, remote_id] = update.split_whitespace().collect::<Vec<_>>()[..] else { continue };
+            if local.bytes().all(|b| b == b'0') {
+                continue; // deleting a branch publishes nothing
+            }
+            self.text("branch or tag name", remote_ref.as_bytes());
+
+            // annotated tags carry their own message and tagger
+            let mut tip = local.to_string();
+            while let (kind, Some(body)) = objects.read(&tip)?
+                && kind == "tag"
+            {
+                self.text(&format!("tag {remote_ref}"), &body);
+                tip = String::from_utf8_lossy(&body)
+                    .lines()
+                    .next()
+                    .and_then(|l| l.strip_prefix("object "))
+                    .context("bad tag")?
+                    .into();
+            }
+            match objects.read(&tip)? {
+                (kind, Some(body)) if kind == "blob" => self.file(remote_ref, body),
+                (kind, _) if kind == "commit" => {
+                    let skip_remote = format!("--remotes={remote}");
+                    let mut args = vec!["rev-list", tip.as_str(), "--not", skip_remote.as_str()];
+                    if git::ok(&["cat-file", "-e", &format!("{remote_id}^{{commit}}")]) {
+                        args.push(remote_id);
+                    }
+                    for commit in git::run(&args)?.lines() {
+                        self.commit(&mut objects, commit)?;
+                    }
+                }
+                _ => self.report.skipped.push((remote_ref.into(), "not a commit")),
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, objects: &mut Objects, id: &str) -> Result<()> {
+        if let Some(body) = objects.read(id)?.1 {
+            // signature blocks are long base64 and say nothing new
+            let mut signature = false;
+            let kept: Vec<&str> = std::str::from_utf8(&body)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| {
+                    signature = l.starts_with("gpgsig") || (signature && l.starts_with(' '));
+                    !signature && !l.starts_with("tree ") && !l.starts_with("parent ")
+                })
+                .collect();
+            self.text(&format!("commit {}", &id[..id.len().min(8)]), kept.join("\n").as_bytes());
+        }
+        self.changes(objects, git::in_commit(id)?)
+    }
+}
