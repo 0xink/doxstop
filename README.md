@@ -1,5 +1,9 @@
 # doxstop
 
+[![CI](https://github.com/0xink/doxstop/actions/workflows/ci.yml/badge.svg)](https://github.com/0xink/doxstop/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/0xink/doxstop?color=555)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/0xink/doxstop?color=555)](https://github.com/0xink/doxstop/releases/latest)
+
 My git hooks for not leaking things. They stop a commit or push that has a secret, a personal detail, or a photo
 that says where it was taken. It all stays on your machine.
 
