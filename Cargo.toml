@@ -1,6 +1,6 @@
 [package]
 name = "doxstop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Git hooks that stop secrets, personal details and photo locations from being committed."
 license = "MIT"
