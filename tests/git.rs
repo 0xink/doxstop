@@ -222,3 +222,57 @@ fn outside_a_repository_is_an_error_not_a_pass() {
     fs::remove_dir_all(repo.path().join(".git")).unwrap();
     assert_eq!(repo.doxstop(&["scan"]).status.code(), Some(2));
 }
+
+fn with_remote(repo: &Repo) {
+    let remote = repo.home.path().join("remote.git");
+    repo.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+    repo.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+}
+
+#[test]
+fn a_hash_line_from_dash_m_is_checked_but_editor_comments_are_not() {
+    let repo = Repo::new();
+    repo.doxstop(&["install"]);
+    repo.stage("a.txt", "hello\n");
+    assert!(!repo.git(&["commit", "-qm", "fix", "-m", "#12 for zorkmid"]).status.success());
+    // in an editor, git throws comment lines away, so they are not worth blocking
+    let editor = repo.home.path().join("editor.sh");
+    fs::write(&editor, "#!/bin/sh\nprintf 'add\\n# zorkmid\\n' > \"$1\"\n").unwrap();
+    fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = repo.git(&["-c", &format!("core.editor={}", editor.display()), "commit", "-q"]);
+    assert!(out.status.success(), "{}", says(&out));
+}
+
+#[test]
+fn a_commit_that_is_not_utf8_is_still_read_and_named() {
+    let repo = Repo::new();
+    with_remote(&repo);
+    repo.stage("a.txt", "hello\n");
+    repo.write(".git/message", b"caf\xe9 for zorkmid\n");
+    repo.git(&["-c", "i18n.commitencoding=latin1", "commit", "-q", "-F", ".git/message"]);
+    repo.doxstop(&["install"]);
+    let out = repo.git(&["push", "origin", "main"]);
+    assert!(!out.status.success(), "{}", says(&out));
+    assert!(says(&out).contains("(commit "), "{}", says(&out));
+    assert!(says(&out).contains("rewrite the commit"), "{}", says(&out));
+}
+
+#[test]
+fn a_file_name_that_is_not_utf8_is_still_scanned() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = Repo::new();
+    fs::write(repo.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), home_path()).unwrap();
+    assert_blocked(&repo.doxstop(&["scan", "--all"]), "home-path");
+}
+
+#[test]
+fn install_never_overwrites_a_saved_hook() {
+    let repo = Repo::new();
+    let hooks = repo.path().join(".git/hooks");
+    fs::write(hooks.join("pre-commit"), "#!/bin/sh\n# first\n").unwrap();
+    repo.doxstop(&["install"]);
+    fs::write(hooks.join("pre-commit"), "#!/bin/sh\n# second\n").unwrap();
+    assert_eq!(repo.doxstop(&["install"]).status.code(), Some(2));
+    assert!(fs::read_to_string(hooks.join("pre-commit.before-doxstop")).unwrap().contains("first"));
+    assert!(fs::read_to_string(hooks.join("pre-commit")).unwrap().contains("second"));
+}

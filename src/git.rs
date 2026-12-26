@@ -15,11 +15,15 @@ fn command() -> Command {
 }
 
 pub fn run(args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&run_bytes(args)?).into_owned())
+}
+
+pub fn run_bytes(args: &[&str]) -> Result<Vec<u8>> {
     let out = command().args(args).output().context("could not run git")?;
     if !out.status.success() {
         bail!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 pub fn ok(args: &[&str]) -> bool {

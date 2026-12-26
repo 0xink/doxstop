@@ -9,6 +9,9 @@ use crate::unpack::{Limits, Unpacker};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 /// A repository can silence generic rules in `.doxstopallow`, never your private list.
 const PRIVATE: &str = "private-word";
@@ -171,16 +174,28 @@ impl Scanner {
 
     /// Every file Git tracks or would track, as it is on disk now.
     pub fn all(&mut self) -> Result<()> {
-        let list = git::run(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
-        for path in list.split('\0').filter(|p| !p.is_empty()) {
-            let Ok(meta) = std::fs::symlink_metadata(path) else { continue };
+        let list = git::run_bytes(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+        for name in list.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+            // the exact bytes open the file; the readable form is only a label
+            let file = Path::new(OsStr::from_bytes(name));
+            let label = String::from_utf8_lossy(name);
+            let path = label.as_ref();
+            let meta = match std::fs::symlink_metadata(file) {
+                Ok(meta) => meta,
+                // tracked, but deleted from the folder
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    self.report.skipped.push((path.into(), "could not be read"));
+                    continue;
+                }
+            };
             if meta.is_symlink() {
-                let target = std::fs::read_link(path)?;
+                let target = std::fs::read_link(file)?;
                 self.file(path, target.to_string_lossy().into_owned().into_bytes());
             } else if meta.len() > git::MAX_BLOB {
                 self.report.skipped.push((path.into(), "file too large"));
             } else if meta.is_file() {
-                self.file(path, std::fs::read(path)?);
+                self.file(path, std::fs::read(file)?);
             }
         }
         Ok(())
@@ -188,11 +203,15 @@ impl Scanner {
 
     pub fn message(&mut self, file: &str) -> Result<()> {
         let text = std::fs::read_to_string(file).context("could not read the commit message")?;
-        // `git commit -v` appends the whole diff below a scissors line; comments are dropped by git too
+        // Git strips `#` lines, and `commit -v`'s diff below the scissors line, only from a message written in an
+        // editor. It sets GIT_EDITOR=: for hooks when no editor was opened, as with `commit -m`.
+        let edited = std::env::var_os("GIT_EDITOR").is_none_or(|e| e != ":");
+        let cleanup = git::run(&["config", "--get", "commit.cleanup"]).unwrap_or_default();
+        let keeps_comments = matches!(cleanup.trim(), "verbatim" | "whitespace" | "scissors");
         let kept: Vec<&str> = text
             .lines()
-            .take_while(|l| !l.contains("------------------------ >8"))
-            .filter(|l| !l.starts_with('#'))
+            .take_while(|l| !(edited && l.starts_with('#') && l.contains("------------------------ >8")))
+            .filter(|l| !edited || keeps_comments || !l.starts_with('#'))
             .collect();
         self.text("commit message", kept.join("\n").as_bytes());
         Ok(())
@@ -240,19 +259,22 @@ impl Scanner {
     }
 
     fn commit(&mut self, objects: &mut Objects, id: &str) -> Result<()> {
+        self.report.commit = Some(id[..id.len().min(8)].to_string());
         if let Some(body) = objects.read(id)?.1 {
             // signature blocks are long base64 and say nothing new
             let mut signature = false;
-            let kept: Vec<&str> = std::str::from_utf8(&body)
-                .unwrap_or_default()
+            let body = String::from_utf8_lossy(&body);
+            let kept: Vec<&str> = body
                 .lines()
                 .filter(|l| {
                     signature = l.starts_with("gpgsig") || (signature && l.starts_with(' '));
                     !signature && !l.starts_with("tree ") && !l.starts_with("parent ")
                 })
                 .collect();
-            self.text(&format!("commit {}", &id[..id.len().min(8)]), kept.join("\n").as_bytes());
+            self.text("commit message", kept.join("\n").as_bytes());
         }
-        self.changes(objects, git::in_commit(id)?)
+        self.changes(objects, git::in_commit(id)?)?;
+        self.report.commit = None;
+        Ok(())
     }
 }

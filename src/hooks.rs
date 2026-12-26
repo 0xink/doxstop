@@ -1,10 +1,10 @@
 //! Installs small shell scripts into one repository. An existing hook is kept and runs first.
 
 use crate::git;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HOOKS: [&str; 4] = ["pre-commit", "commit-msg", "pre-merge-commit", "pre-push"];
 const MARKER: &str = "# installed by doxstop";
@@ -40,11 +40,20 @@ pub fn install() -> Result<()> {
     }
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().context("the path to doxstop is not valid UTF-8")?;
+    let foreign = |path: &Path| fs::read(path).is_ok_and(|old| !String::from_utf8_lossy(&old).contains(MARKER));
+    // check every hook before touching any, so a refusal leaves nothing half done
+    for hook in HOOKS {
+        let saved = dir.join(format!("{hook}{SAVED}"));
+        if foreign(&dir.join(hook)) && saved.exists() {
+            bail!(
+                "{hook} was replaced after doxstop saved your original in {}. Merge or remove one first",
+                saved.display()
+            );
+        }
+    }
     for hook in HOOKS {
         let path = dir.join(hook);
-        if let Ok(old) = fs::read(&path)
-            && !String::from_utf8_lossy(&old).contains(MARKER)
-        {
+        if foreign(&path) {
             fs::rename(&path, dir.join(format!("{hook}{SAVED}")))?;
             println!("kept your existing {hook} hook; it runs before doxstop");
         }

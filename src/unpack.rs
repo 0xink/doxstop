@@ -79,15 +79,18 @@ impl<'a> Unpacker<'a> {
     }
 
     fn open(&mut self, place: &str, data: &[u8], depth: u8) {
-        const UNSUPPORTED: [(&[u8], &str); 5] = [
+        const UNSUPPORTED: [(&[u8], &str); 4] = [
             (b"\xfd7zXZ\0", "xz is not supported"),
             (b"\x28\xb5\x2f\xfd", "zstd is not supported"),
-            (b"BZh9", "bzip2 is not supported"),
             (b"7z\xbc\xaf\x27\x1c", "7z is not supported"),
             (b"Rar!\x1a\x07", "rar is not supported"),
         ];
         if let Some((_, why)) = UNSUPPORTED.iter().find(|(magic, _)| data.starts_with(magic)) {
             self.skip(place, why);
+        }
+        // the digit is the block size, 1 to 9
+        if data.starts_with(b"BZh") && data.get(3).is_some_and(|b| matches!(b, b'1'..=b'9')) {
+            self.skip(place, "bzip2 is not supported");
         }
         match data {
             _ if data.starts_with(b"PK\x03\x04") => self.zip(place, data, depth),
@@ -234,7 +237,11 @@ impl<'a> Unpacker<'a> {
             let Ok(out) = ANY_PADDING.decode(&run[..run.len() - run.len() % 4]) else { continue };
             let readable = std::str::from_utf8(&out).is_ok()
                 || [&b"\x89PNG"[..], b"\xff\xd8\xff", b"PK\x03\x04", &[0x1f, 0x8b]].iter().any(|m| out.starts_with(m));
-            if readable && self.used_bytes + out.len() <= self.limits.total_bytes {
+            if readable {
+                if self.used_bytes + out.len() > self.limits.total_bytes {
+                    self.skip(place, "too large when unpacked");
+                    continue;
+                }
                 self.used_bytes += out.len();
                 self.add(format!("{place}!base64"), out, depth);
             }
@@ -254,6 +261,7 @@ fn utf16(data: &[u8], big_endian: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD as ANY;
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -304,6 +312,15 @@ mod tests {
         let (views, skipped) = unpack(zip(&many), &Limits { entries: 10, ..Limits::default() });
         assert!(views.len() <= 10);
         assert!(skipped.iter().any(|s| s.1 == "too many entries"));
+    }
+
+    #[test]
+    fn base64_over_the_budget_and_any_bzip2_are_reported() {
+        let data = ANY.encode([b'a'; 300]).into_bytes();
+        let (_, skipped) = unpack(data, &Limits { total_bytes: 100, ..Limits::default() });
+        assert_eq!(skipped[0].1, "too large when unpacked");
+        let (_, skipped) = unpack(b"BZh1xxxx".to_vec(), &Limits::default());
+        assert_eq!(skipped[0].1, "bzip2 is not supported");
     }
 
     #[test]

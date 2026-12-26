@@ -14,7 +14,7 @@ that says where it was taken. It all stays on your machine.
 |---|---|
 | API keys and tokens, using the [gitleaks](https://github.com/gitleaks/gitleaks) rules | blocks |
 | Words on your private list: real name, old handles, employer | blocks |
-| Home folder paths such as `/home/<you>` | blocks |
+| Home folder paths such as `/home/<you>`, including WSL and `/var/home` | blocks |
 | Location data in JPEG, PNG, HEIC, WebP, MP4, MOV, MKV | blocks |
 | Email addresses that are not `noreply` | warns |
 
@@ -32,7 +32,7 @@ doxstop install    # adds the hooks to the repository you are in
 ```
 ```sh
 doxstop scan             # what is staged
-doxstop scan --all       # every file in the folder
+doxstop scan --all       # every tracked and unignored file
 doxstop scan --strict    # also fail if something could not be looked inside
 doxstop uninstall        # remove the hooks
 ```
@@ -56,7 +56,8 @@ Neither can silence your private list.
 ## How it works
 - **Reads what Git will store**, not the files in your folder. Stage a secret, delete it from the file, and it is
   still caught.
-- **Checks again on push**, one commit at a time, so something added and later deleted is still caught.
+- **Checks again on push**, one commit at a time, so something added and later deleted is still caught. It tells you which commit, because that's the one you
+  have to rewrite.
 - **Unpacks carefully.** Archive contents are never written to disk or run, and depth, size and entry count are
   capped against decompression bombs.
 

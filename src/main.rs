@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     /// Check what is staged for the next commit
     Scan {
-        /// Check every file in the folder instead
+        /// Check every tracked and unignored file instead
         #[arg(long)]
         all: bool,
         /// Also fail when something could not be looked inside

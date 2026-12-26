@@ -28,7 +28,12 @@ const PLACEHOLDERS: &[&str] = &[
 ];
 
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:/home/|/Users/|[A-Za-z]:\\{1,2}Users\\{1,2})([A-Za-z0-9_][A-Za-z0-9._-]*)").unwrap()
+    // the optional prefixes are where other systems mount home folders: /var, /usr, WSL, Cygwin and Git Bash
+    Regex::new(concat!(
+        r"(?:(?:/var|/usr|(?:/mnt|/cygdrive)?/[A-Za-z])?(?:/home/|/Users/)|[A-Za-z]:\\{1,2}Users\\{1,2})",
+        r"([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    ))
+    .unwrap()
 });
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z0-9._%+-]+)@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b").unwrap());
@@ -176,6 +181,16 @@ mod tests {
         assert_eq!(home_paths(&format!("file://{}", home("zork"))).len(), 1);
         assert!(home_paths(&home("user")).is_empty());
         assert!(home_paths(&format!("https://example.com{}", home("zork"))).is_empty());
+    }
+
+    #[test]
+    fn finds_home_folders_mounted_elsewhere_but_not_project_folders() {
+        for prefix in ["/var", "/usr", "/mnt/c", "/cygdrive/d", "/c"] {
+            assert_eq!(home_paths(&format!("cd {prefix}{}", home("zork"))).len(), 1, "{prefix}");
+        }
+        for prefix in ["pages", "src/var", "https://example.com/var"] {
+            assert!(home_paths(&format!("{prefix}{}", home("zork"))).is_empty(), "{prefix}");
+        }
     }
 
     #[test]
