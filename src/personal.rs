@@ -28,15 +28,54 @@ const PLACEHOLDERS: &[&str] = &[
 ];
 
 static HOME_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    // the optional prefixes are where other systems mount home folders: /var, /usr, WSL, Cygwin and Git Bash
     Regex::new(concat!(
-        r"(?:(?:/var|/usr|(?:/mnt|/cygdrive)?/[A-Za-z])?(?:/home/|/Users/)|[A-Za-z]:\\{1,2}Users\\{1,2})",
+        r"(?:",
+        // where home folders get mounted: Fedora, FreeBSD, Solaris and NFS servers
+        r"(?:/var|/usr|/export",
+        // WSL, Cygwin and Git Bash
+        r"|(?:/mnt|/cygdrive)?/[A-Za-z]",
+        // other disks on Linux and macOS
+        r"|/mnt/[A-Za-z0-9._-]+|(?:/System)?/Volumes/[^/\r\n]+)?",
+        r"(?:/home/|/Users/)",
+        r"|[A-Za-z]:\\{1,2}Users\\{1,2})",
         r"([A-Za-z0-9_][A-Za-z0-9._-]*)",
+    ))
+    .unwrap()
+});
+/// What can touch the front of an absolute path, letter against slash, without being part of it.
+static STUCK_ON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:",
+        // a compiler option such as -I or -L
+        r"(?:^|[^A-Za-z0-9_-])-(?:[A-Za-z]|isystem|iquote|idirafter)",
+        // an escaped line break or tab in JSON or source code
+        r"|\\[nrt]",
+        // a terminal colour code, as in saved notebook errors
+        r"|\[[0-9;]*m",
+        r")$",
     ))
     .unwrap()
 });
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b([A-Za-z0-9._%+-]+)@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b").unwrap());
+
+/// Is a path starting after `before` only the tail of a web address or a longer path?
+fn is_tail(before: &str) -> bool {
+    // enough to see a long web address, without rereading a minified file for every match
+    let near = &before[before.floor_char_boundary(before.len().saturating_sub(2048))..];
+    // `:`, `?` and `=` end an address: what follows them can be a path on someone's disk
+    let in_address = |c: char| c.is_alphanumeric() || "-._~%@:/{}$".contains(c);
+    if let Some((scheme, address)) = near.rsplit_once("://")
+        && !address.is_empty()
+        && !address.starts_with('/')
+        && !address.ends_with(':')
+        && address.chars().all(in_address)
+    {
+        // straight after the host in file://host, it is a whole path on that computer
+        return !scheme.ends_with("file") || address.contains('/');
+    }
+    near.ends_with(|c: char| c.is_ascii_alphanumeric()) && !STUCK_ON.is_match(near)
+}
 
 /// Byte offsets of home paths that name a real-looking account.
 pub fn home_paths(text: &str) -> Vec<usize> {
@@ -44,10 +83,8 @@ pub fn home_paths(text: &str) -> Vec<usize> {
         .captures_iter(text)
         .filter_map(|c| {
             let m = c.get(0).unwrap();
-            // straight after a host name it is part of a web address, not a folder on someone's disk
-            let in_url = text[..m.start()].chars().next_back().is_some_and(|p| p.is_ascii_alphanumeric() || p == '-');
             let name = c[1].trim_end_matches('.').to_ascii_lowercase();
-            (!in_url && !PLACEHOLDERS.contains(&name.as_str())).then_some(m.start())
+            (!PLACEHOLDERS.contains(&name.as_str()) && !is_tail(&text[..m.start()])).then_some(m.start())
         })
         .collect()
 }
@@ -190,6 +227,33 @@ mod tests {
         }
         for prefix in ["pages", "src/var", "https://example.com/var"] {
             assert!(home_paths(&format!("{prefix}{}", home("zork"))).is_empty(), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn finds_home_folders_on_other_disks_and_servers() {
+        let mounts = ["/export", "/mnt/backup", "/System/Volumes/Data", "/Volumes/Old Disk"];
+        for mount in mounts {
+            let path = format!("cd {mount}/{}/zork/project", "Users");
+            assert_eq!(home_paths(&path), [3], "{mount}");
+        }
+    }
+
+    #[test]
+    fn finds_home_paths_with_something_stuck_to_the_front() {
+        let stuck = ["-I", "cc -L", "-isystem", r"failed:\n", "\u{1b}[0;32m", "${DIR:-", "file://localhost"];
+        for front in stuck {
+            assert_eq!(home_paths(&format!("{front}{}", home("zork"))), [front.len()], "{front}");
+        }
+    }
+
+    #[test]
+    fn a_path_handed_to_a_web_address_is_not_part_of_it() {
+        for front in ["https://example.com/?open=", "https://example.com:"] {
+            assert_eq!(home_paths(&format!("{front}{}", home("zork"))).len(), 1, "{front}");
+        }
+        for front in ["http://localhost:3000", "https://example.com/a_", "https://{host}", "/api/v2"] {
+            assert!(home_paths(&format!("{front}{}", home("zork"))).is_empty(), "{front}");
         }
     }
 

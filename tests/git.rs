@@ -56,6 +56,23 @@ impl Repo {
         self.write(name, data);
         self.git(&["add", name]);
     }
+
+    /// Commits what is staged, typing a subject and `line` above the notes Git puts in the editor.
+    fn commit_in_editor(&self, line: &str, settings: &[&str], options: &[&str]) -> Output {
+        let editor = self.home.path().join("editor.sh");
+        let script =
+            format!("#!/bin/sh\n{{ printf 'subject\\n{line}\\n'; cat \"$1\"; }} > \"$1.new\"\nmv \"$1.new\" \"$1\"\n");
+        fs::write(&editor, script).unwrap();
+        fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let editor = format!("core.editor={}", editor.display());
+        let mut args = vec!["-c", &editor];
+        for setting in settings {
+            args.extend(["-c", setting]);
+        }
+        args.push("commit");
+        args.extend(options);
+        self.git(&args)
+    }
 }
 
 fn says(output: &Output) -> String {
@@ -101,9 +118,9 @@ fn hooks_stop_a_commit_and_a_bad_message() {
     let repo = Repo::new();
     assert!(repo.doxstop(&["install"]).status.success());
     repo.stage("a.txt", home_path());
-    assert!(!repo.git(&["commit", "-qm", "add"]).status.success());
+    assert_blocked(&repo.git(&["commit", "-qm", "add"]), "home-path");
     repo.stage("a.txt", "hello\n");
-    assert!(!repo.git(&["commit", "-qm", "thanks zorkmid"]).status.success());
+    assert_blocked(&repo.git(&["commit", "-qm", "thanks zorkmid"]), "private-word");
     assert!(repo.git(&["commit", "-qm", "add"]).status.success());
 }
 
@@ -114,7 +131,7 @@ fn commit_dash_a_is_checked() {
     repo.git(&["commit", "-qm", "add"]);
     repo.doxstop(&["install"]);
     repo.write("a.txt", home_path());
-    assert!(!repo.git(&["commit", "-qam", "change"]).status.success());
+    assert_blocked(&repo.git(&["commit", "-qam", "change"]), "home-path");
 }
 
 #[test]
@@ -160,7 +177,30 @@ fn push_of_clean_history_and_a_tag_passes_then_a_bad_tag_is_stopped() {
     let out = repo.git(&["push", "origin", "main"]);
     assert!(out.status.success(), "{}", says(&out));
     repo.git(&["tag", "-a", "v1", "-m", "for zorkmid"]);
-    assert!(!repo.git(&["push", "origin", "v1"]).status.success());
+    let out = repo.git(&["push", "origin", "v1"]);
+    assert_blocked(&out, "private-word");
+    assert!(says(&out).contains("delete the tag"), "{}", says(&out));
+    assert!(!says(&out).contains("stage again"), "{}", says(&out));
+}
+
+#[test]
+fn push_advice_follows_what_blocked_it() {
+    let repo = Repo::new();
+    with_remote(&repo);
+    // an address that only warns, in a commit whose branch name blocks
+    repo.stage("a.txt", format!("someone.real{}mailhost.org\n", '@'));
+    repo.git(&["commit", "-qm", "add"]);
+    repo.doxstop(&["install"]);
+    let out = repo.git(&["push", "origin", "main:for-zorkmid"]);
+    assert_blocked(&out, "private-word");
+    assert!(says(&out).contains("Rename the branch"), "{}", says(&out));
+    assert!(!says(&out).contains("rewrite the commit"), "{}", says(&out));
+
+    repo.stage("b.7z", b"7z\xbc\xaf\x27\x1cxxxx");
+    repo.git(&["commit", "-qm", "pack"]);
+    let out = repo.command("git").env("DOXSTOP_STRICT", "1").args(["push", "origin", "main"]).output().unwrap();
+    assert_blocked(&out, "7z is not supported");
+    assert!(says(&out).contains("Strict mode stopped this push"), "{}", says(&out));
 }
 
 #[test]
@@ -234,13 +274,54 @@ fn a_hash_line_from_dash_m_is_checked_but_editor_comments_are_not() {
     let repo = Repo::new();
     repo.doxstop(&["install"]);
     repo.stage("a.txt", "hello\n");
-    assert!(!repo.git(&["commit", "-qm", "fix", "-m", "#12 for zorkmid"]).status.success());
+    let out = repo.git(&["commit", "-qm", "fix", "-m", "#12 for zorkmid"]);
+    assert_blocked(&out, "private-word");
     // in an editor, git throws comment lines away, so they are not worth blocking
-    let editor = repo.home.path().join("editor.sh");
-    fs::write(&editor, "#!/bin/sh\nprintf 'add\\n# zorkmid\\n' > \"$1\"\n").unwrap();
-    fs::set_permissions(&editor, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let out = repo.git(&["-c", &format!("core.editor={}", editor.display()), "commit", "-q"]);
+    let out = repo.commit_in_editor("# zorkmid", &[], &[]);
     assert!(out.status.success(), "{}", says(&out));
+}
+
+#[test]
+fn comment_lines_git_keeps_from_an_editor_are_checked() {
+    // (typed line, settings, commit options)
+    let kept: [(&str, &[&str], &[&str]); 5] = [
+        ("# zorkmid", &["core.commentChar=;"], &[]),
+        // two names for one setting, and the last one wins
+        ("// zorkmid", &["core.commentString=//", "core.commentChar=;"], &[]),
+        ("# zorkmid", &["commit.cleanup=whitespace"], &[]),
+        ("# zorkmid", &[], &["--cleanup=verbatim"]),
+        ("# zorkmid", &["commit.cleanup=strip"], &["--clean", "whitespace"]),
+    ];
+    for (line, settings, options) in kept {
+        let repo = Repo::new();
+        repo.doxstop(&["install"]);
+        repo.stage("a.txt", "hello\n");
+        let out = repo.commit_in_editor(line, settings, options);
+        assert_eq!(out.status.code(), Some(1), "{settings:?} {options:?}: {}", says(&out));
+        assert!(says(&out).contains("private-word"), "{settings:?} {options:?}: {}", says(&out));
+    }
+}
+
+#[test]
+fn comment_lines_git_drops_are_ignored_whatever_starts_them() {
+    let dropped: [(&str, &[&str], &[&str]); 4] = [
+        ("; zorkmid", &["core.commentChar=;"], &[]),
+        ("// zorkmid", &["core.commentChar=;", "core.commentString=//"], &[]),
+        ("# zorkmid", &["commit.cleanup=verbatim"], &["--cleanup=strip"]),
+        // the template's "#12" makes git start its notes, which name the untracked file, with something else
+        ("add", &["core.commentChar=auto", "commit.template=.git/template"], &[]),
+    ];
+    for (line, settings, options) in dropped {
+        let repo = Repo::new();
+        repo.doxstop(&["install"]);
+        repo.stage("a.txt", "hello\n");
+        repo.write("zorkmid.txt", "not staged\n");
+        repo.write(".git/template", "#12\n");
+        let out = repo.commit_in_editor(line, settings, options);
+        assert!(out.status.success(), "{settings:?} {options:?}: {}", says(&out));
+        let stored = repo.git(&["log", "--format=%B"]).stdout;
+        assert!(!String::from_utf8_lossy(&stored).contains("zorkmid"), "{settings:?} {options:?}");
+    }
 }
 
 #[test]
@@ -275,4 +356,54 @@ fn install_never_overwrites_a_saved_hook() {
     assert_eq!(repo.doxstop(&["install"]).status.code(), Some(2));
     assert!(fs::read_to_string(hooks.join("pre-commit.before-doxstop")).unwrap().contains("first"));
     assert!(fs::read_to_string(hooks.join("pre-commit")).unwrap().contains("second"));
+}
+
+#[test]
+fn the_diff_shown_by_commit_dash_v_is_not_part_of_the_message() {
+    for setting in ["core.commentChar=#", "core.commentChar=;", "core.commentChar=auto"] {
+        let repo = Repo::new();
+        repo.stage("a.txt", "zorkmid\n");
+        repo.git(&["commit", "-qm", "add"]);
+        repo.doxstop(&["install"]);
+        repo.stage("a.txt", "taken out\n");
+        // with "#12" in the template, "auto" has to pick something other than #
+        repo.write(".git/template", "#12\n");
+        let out = repo.commit_in_editor("clean up", &[setting, "commit.template=.git/template"], &["-v"]);
+        assert!(out.status.success(), "{setting}: {}", says(&out));
+    }
+}
+
+#[test]
+fn scan_all_reports_a_submodule_it_does_not_look_inside() {
+    let repo = Repo::new();
+    let inner = repo.path().join("lib");
+    repo.git(&["init", "-q", inner.to_str().unwrap()]);
+    repo.git(&["-C", "lib", "commit", "-q", "--allow-empty", "-m", "start"]);
+    repo.git(&["add", "lib"]);
+    let out = repo.doxstop(&["scan", "--all"]);
+    assert!(out.status.success(), "{}", says(&out));
+    assert!(says(&out).contains("submodule"), "{}", says(&out));
+    assert_blocked(&repo.doxstop(&["scan", "--all", "--strict"]), "submodule");
+}
+
+#[test]
+fn a_repository_whose_path_is_not_utf8_is_checked() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = Repo::new();
+    let odd = repo.home.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    fs::rename(repo.path(), &odd).unwrap();
+    let git = |args: &[&str]| repo.command("git").current_dir(&odd).args(args).output().unwrap();
+    git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    git(&["worktree", "add", "-q", "linked"]);
+
+    // from a linked worktree, git gives full paths for the hooks folder and the message
+    let linked = odd.join("linked");
+    let mut install = repo.command(env!("CARGO_BIN_EXE_doxstop"));
+    assert!(install.current_dir(&linked).arg("install").status().unwrap().success());
+    for folder in [".", "linked"] {
+        let commit = |message| git(&["-C", folder, "commit", "-q", "--allow-empty", "-m", message]);
+        assert_blocked(&commit("for zorkmid"), "private-word");
+        let out = commit("add");
+        assert!(out.status.success(), "{folder}: {}", says(&out));
+    }
 }

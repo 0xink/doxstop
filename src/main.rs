@@ -9,6 +9,7 @@ mod unpack;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::ffi::OsString;
 use std::io::Read;
 use std::process::ExitCode;
 
@@ -48,7 +49,7 @@ enum Command {
     Hook {
         name: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
 }
 
@@ -81,14 +82,9 @@ fn run(command: Command) -> Result<bool> {
         Command::Uninstall => hooks::uninstall()?,
         Command::Init => init()?,
         command => {
+            let started_in = std::env::current_dir()?;
             // every path in git's output is relative to the top of the repository
-            let message_file = match &command {
-                Command::Hook { name, args } if name == "commit-msg" => {
-                    Some(std::path::absolute(args.first().context("commit-msg needs a file")?)?)
-                }
-                _ => None,
-            };
-            std::env::set_current_dir(git::run(&["rev-parse", "--show-toplevel"])?.trim_end())?;
+            std::env::set_current_dir(git::path(&["rev-parse", "--show-toplevel"])?)?;
             let mut scanner = scan::Scanner::new()?;
             let strict = match command {
                 Command::Scan { all, strict } => {
@@ -102,11 +98,15 @@ fn run(command: Command) -> Result<bool> {
                 Command::Hook { name, args } => {
                     match name.as_str() {
                         "pre-commit" | "pre-merge-commit" => scanner.staged()?,
-                        "commit-msg" => scanner.message(&message_file.unwrap_or_default().to_string_lossy())?,
+                        "commit-msg" => {
+                            let file = args.first().context("commit-msg needs a file")?;
+                            scanner.message(&started_in.join(file))?;
+                        }
                         "pre-push" => {
                             let mut updates = String::new();
                             std::io::stdin().read_to_string(&mut updates)?;
-                            scanner.push(args.first().map_or("origin", String::as_str), &updates)?;
+                            let remote = args.first().map_or("origin".into(), |r| r.to_string_lossy());
+                            scanner.push(&remote, &updates)?;
                         }
                         other => anyhow::bail!("unknown hook {other}"),
                     }

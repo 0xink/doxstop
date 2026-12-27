@@ -1,9 +1,11 @@
 //! Turns one file into every readable "view" of it: the bytes themselves, plus anything compressed or
 //! encoded inside. Everything happens in memory. Nothing is written to disk and nothing is executed.
 
+use crate::location::is_media;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use flate2::read::{GzDecoder, ZlibDecoder};
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
 /// Limits against decompression bombs.
@@ -70,42 +72,31 @@ impl<'a> Unpacker<'a> {
         if data.starts_with(b"version https://git-lfs") {
             self.skip(&place, "Git LFS pointer");
         }
-        if depth < self.limits.depth {
+        if let Some(why) = unsupported(&data) {
+            self.skip(&place, why);
+        } else if depth < self.limits.depth {
             self.open(&place, &data, depth + 1);
-        } else if data.starts_with(b"PK\x03\x04") || data.starts_with(&[0x1f, 0x8b]) {
+        } else if has_more_inside(&place, &data) {
             self.skip(&place, "nested too deeply");
         }
         self.views.push(View { place, data });
     }
 
     fn open(&mut self, place: &str, data: &[u8], depth: u8) {
-        const UNSUPPORTED: [(&[u8], &str); 4] = [
-            (b"\xfd7zXZ\0", "xz is not supported"),
-            (b"\x28\xb5\x2f\xfd", "zstd is not supported"),
-            (b"7z\xbc\xaf\x27\x1c", "7z is not supported"),
-            (b"Rar!\x1a\x07", "rar is not supported"),
-        ];
-        if let Some((_, why)) = UNSUPPORTED.iter().find(|(magic, _)| data.starts_with(magic)) {
-            self.skip(place, why);
-        }
-        // the digit is the block size, 1 to 9
-        if data.starts_with(b"BZh") && data.get(3).is_some_and(|b| matches!(b, b'1'..=b'9')) {
-            self.skip(place, "bzip2 is not supported");
-        }
-        match data {
-            _ if data.starts_with(b"PK\x03\x04") => self.zip(place, data, depth),
-            _ if data.starts_with(&[0x1f, 0x8b]) => {
+        match Format::of(data) {
+            Format::Zip => self.zip(place, data, depth),
+            Format::Gzip => {
                 if let Some(out) = self.inflate(GzDecoder::new(data), place) {
                     self.add(format!("{place}!gzip"), out, depth);
                 }
             }
-            _ if data.get(257..262) == Some(b"ustar") => self.tar(place, data, depth),
-            _ if data.starts_with(b"\x89PNG\r\n\x1a\n") => self.png(place, data, depth),
-            _ if data.starts_with(b"%PDF") => self.pdf(place, data, depth),
-            _ if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) => {
+            Format::Tar => self.tar(place, data, depth),
+            Format::Png => self.png(place, data, depth),
+            Format::Pdf => self.pdf(place, data, depth),
+            Format::Utf16 => {
                 self.add(format!("{place}!utf16"), utf16(&data[2..], data[0] == 0xfe), depth);
             }
-            _ => self.base64(place, data, depth),
+            Format::Other => self.base64(place, data, depth),
         }
     }
 
@@ -158,30 +149,11 @@ impl<'a> Unpacker<'a> {
         }
     }
 
-    /// PNG text chunks may be zlib-compressed, which a plain text search cannot see.
     fn png(&mut self, place: &str, data: &[u8], depth: u8) {
-        let mut at = 8;
-        while at + 12 <= data.len() {
-            let len = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-            let kind = &data[at + 4..at + 8];
-            let Some(body) = data.get(at + 8..(at + 8).saturating_add(len)) else { break };
-            let compressed = match kind {
-                // keyword, NUL, method byte, zlib stream
-                b"zTXt" => body.iter().position(|&b| b == 0).and_then(|n| body.get(n + 2..)),
-                // keyword, NUL, flag, method, language, NUL, translated keyword, NUL, zlib stream
-                b"iTXt" => body
-                    .iter()
-                    .position(|&b| b == 0)
-                    .filter(|n| body.get(n + 1) == Some(&1))
-                    .and_then(|n| body.get(n + 3..)?.splitn(3, |&b| b == 0).nth(2)),
-                _ => None,
-            };
-            if let Some(stream) = compressed
-                && let Some(out) = self.inflate(ZlibDecoder::new(stream), place)
-            {
+        for stream in compressed_png_text(data) {
+            if let Some(out) = self.inflate(ZlibDecoder::new(stream), place) {
                 self.add(format!("{place}!text"), out, depth);
             }
-            at = at.saturating_add(12 + len);
         }
     }
 
@@ -215,38 +187,127 @@ impl<'a> Unpacker<'a> {
         }
     }
 
-    /// Notebook outputs, data URLs and source maps carry base64. Decode long runs and look again.
     fn base64(&mut self, place: &str, data: &[u8], depth: u8) {
-        const ANY_PADDING: GeneralPurpose = GeneralPurpose::new(
-            &base64::alphabet::STANDARD,
-            GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
-        );
-        // notebooks wrap base64 with a literal backslash-n
-        let joined;
-        let text = if place.ends_with(".ipynb") {
-            joined = String::from_utf8_lossy(data).replace("\\n", "").into_bytes();
-            &joined[..]
-        } else {
-            data
-        };
-        let is_b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
-        for run in text.split(|b| !is_b64(b)).filter(|r| r.len() >= 24) {
+        let text = without_notebook_wrapping(place, data);
+        for run in base64_runs(&text) {
             if self.used_entries >= self.limits.entries {
                 return self.skip(place, "too many entries");
             }
-            let Ok(out) = ANY_PADDING.decode(&run[..run.len() - run.len() % 4]) else { continue };
-            let readable = std::str::from_utf8(&out).is_ok()
-                || [&b"\x89PNG"[..], b"\xff\xd8\xff", b"PK\x03\x04", &[0x1f, 0x8b]].iter().any(|m| out.starts_with(m));
-            if readable {
-                if self.used_bytes + out.len() > self.limits.total_bytes {
-                    self.skip(place, "too large when unpacked");
-                    continue;
-                }
-                self.used_bytes += out.len();
-                self.add(format!("{place}!base64"), out, depth);
+            let Some(out) = decode_base64(run) else { continue };
+            if self.used_bytes + out.len() > self.limits.total_bytes {
+                self.skip(place, "too large when unpacked");
+                continue;
             }
+            self.used_bytes += out.len();
+            self.add(format!("{place}!base64"), out, depth);
         }
     }
+}
+
+/// The formats that can be opened.
+#[derive(PartialEq)]
+enum Format {
+    Zip,
+    Gzip,
+    Tar,
+    Png,
+    Pdf,
+    Utf16,
+    /// Anything else, which may still have base64 in it.
+    Other,
+}
+
+impl Format {
+    fn of(data: &[u8]) -> Self {
+        match data {
+            _ if data.starts_with(b"PK\x03\x04") => Self::Zip,
+            _ if data.starts_with(&[0x1f, 0x8b]) => Self::Gzip,
+            _ if data.get(257..262) == Some(b"ustar") => Self::Tar,
+            _ if data.starts_with(b"\x89PNG\r\n\x1a\n") => Self::Png,
+            _ if data.starts_with(b"%PDF") => Self::Pdf,
+            _ if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) => Self::Utf16,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Why a compressed format cannot be opened, if it is one of those.
+fn unsupported(data: &[u8]) -> Option<&'static str> {
+    const FORMATS: [(&[u8], &str); 4] = [
+        (b"\xfd7zXZ\0", "xz is not supported"),
+        (b"\x28\xb5\x2f\xfd", "zstd is not supported"),
+        (b"7z\xbc\xaf\x27\x1c", "7z is not supported"),
+        (b"Rar!\x1a\x07", "rar is not supported"),
+    ];
+    // the digit is the block size, 1 to 9
+    if data.starts_with(b"BZh") && data.get(3).is_some_and(|b| matches!(b, b'1'..=b'9')) {
+        return Some("bzip2 is not supported");
+    }
+    FORMATS.iter().find(|(magic, _)| data.starts_with(magic)).map(|&(_, why)| why)
+}
+
+/// Would opening this show anything that its plain bytes do not?
+fn has_more_inside(place: &str, data: &[u8]) -> bool {
+    match Format::of(data) {
+        Format::Png => !compressed_png_text(data).is_empty(),
+        Format::Other => {
+            let text = without_notebook_wrapping(place, data);
+            base64_runs(&text).any(|run| decode_base64(run).is_some())
+        }
+        _ => true,
+    }
+}
+
+/// PNG text chunks may be zlib-compressed, which a plain text search cannot see.
+fn compressed_png_text(data: &[u8]) -> Vec<&[u8]> {
+    let mut streams = Vec::new();
+    let mut at = 8;
+    while at + 12 <= data.len() {
+        let len = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &data[at + 4..at + 8];
+        let Some(body) = data.get(at + 8..(at + 8).saturating_add(len)) else { break };
+        streams.extend(match kind {
+            // keyword, NUL, method byte, zlib stream
+            b"zTXt" => body.iter().position(|&b| b == 0).and_then(|n| body.get(n + 2..)),
+            // keyword, NUL, flag, method, language, NUL, translated keyword, NUL, zlib stream
+            b"iTXt" => body
+                .iter()
+                .position(|&b| b == 0)
+                .filter(|n| body.get(n + 1) == Some(&1))
+                .and_then(|n| body.get(n + 3..)?.splitn(3, |&b| b == 0).nth(2)),
+            _ => None,
+        });
+        at = at.saturating_add(12 + len);
+    }
+    streams
+}
+
+/// Notebooks wrap base64 with a literal backslash-n.
+fn without_notebook_wrapping<'a>(place: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
+    if place.ends_with(".ipynb") {
+        String::from_utf8_lossy(data).replace("\\n", "").into_bytes().into()
+    } else {
+        data.into()
+    }
+}
+
+/// Notebook outputs, data URLs and source maps carry base64. Short runs are mostly ordinary words.
+fn base64_runs(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let is_b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    text.split(move |b| !is_b64(b)).filter(|run| run.len() >= 24)
+}
+
+/// Decodes a run if the result is text or a known format. Checksums and long names also decode, to noise that
+/// a short private word could match by chance.
+fn decode_base64(run: &[u8]) -> Option<Vec<u8>> {
+    const ANY_PADDING: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let out = ANY_PADDING.decode(&run[..run.len() - run.len() % 4]).ok()?;
+    let archive = || matches!(Format::of(&out), Format::Zip | Format::Gzip | Format::Tar | Format::Pdf);
+    let known = std::str::from_utf8(&out).is_ok() || is_media(&out) || archive() || unsupported(&out).is_some();
+    known.then_some(out)
 }
 
 fn utf16(data: &[u8], big_endian: bool) -> Vec<u8> {
@@ -332,6 +393,72 @@ mod tests {
         let (views, skipped) = unpack(data, &Limits::default());
         assert!(views.len() <= 4);
         assert_eq!(skipped[0].1, "nested too deeply");
+    }
+
+    fn png_chunk(kind: &[u8], body: &[u8]) -> Vec<u8> {
+        let png = b"\x89PNG\r\n\x1a\n";
+        [&png[..], &(body.len() as u32).to_be_bytes(), kind, body, &[0; 4]].concat()
+    }
+
+    #[test]
+    fn everything_left_closed_at_the_depth_limit_is_reported() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(2);
+        header.set_cksum();
+        tar.append_data(&mut header, "a.txt", &b"hi"[..]).unwrap();
+        let limits = Limits { depth: 0, ..Limits::default() };
+        let deep = [
+            ("zip", zip(&[("a.txt", b"hi")])),
+            ("gzip", gzip(b"hi")),
+            ("tar", tar.into_inner().unwrap()),
+            ("pdf", b"%PDF-1.7".to_vec()),
+            ("png text", png_chunk(b"zTXt", b"note\0\0stream")),
+            ("utf16", b"\xff\xfeh\0i\0".to_vec()),
+            ("base64", ANY.encode("a sentence that is long enough").into_bytes()),
+        ];
+        for (name, data) in deep {
+            let (_, skipped) = unpack(data, &limits);
+            assert_eq!(skipped, [("f".to_string(), "nested too deeply")], "{name}");
+        }
+        let (_, skipped) = unpack(b"7z\xbc\xaf\x27\x1cxxxx".to_vec(), &limits);
+        assert_eq!(skipped, [("f".to_string(), "7z is not supported")]);
+    }
+
+    #[test]
+    fn plain_files_at_the_depth_limit_are_not_reported() {
+        let limits = Limits { depth: 0, ..Limits::default() };
+        let checksum = b"0123456789abcdef0123456789abcdef01234567".to_vec();
+        for data in [b"hello".to_vec(), checksum, png_chunk(b"IDAT", b"pixels")] {
+            let (views, skipped) = unpack(data, &limits);
+            assert_eq!(views.len(), 1);
+            assert_eq!(skipped, []);
+        }
+    }
+
+    #[test]
+    fn known_formats_in_base64_are_looked_at_and_noise_is_not() {
+        let formats: [&[u8]; 8] = [
+            b"%PDF-1.7\xff",
+            b"RIFF\x10\0\0\0WEBP\xff",
+            b"\0\0\0\x18ftypheic\xff",
+            b"\0\0\0\x18ftypisom\xff",
+            b"II*\0\xff",
+            b"MM\0*\xff",
+            b"\x1a\x45\xdf\xa3\xff",
+            b"\xff\xd8\xff\xe1",
+        ];
+        for start in formats {
+            let file = [start, &[0xa5; 30]].concat();
+            let (views, _) = unpack(ANY.encode(&file).into_bytes(), &Limits::default());
+            let found = views.iter().any(|v| v.place == "f!base64" && v.data.starts_with(start));
+            assert!(found, "{}", start.escape_ascii());
+        }
+        let (_, skipped) =
+            unpack(ANY.encode([&b"\xfd7zXZ\0"[..], &[0xa5; 30]].concat()).into_bytes(), &Limits::default());
+        assert_eq!(skipped, [("f!base64".to_string(), "xz is not supported")]);
+        let (views, _) = unpack(ANY.encode([0xa5; 64]).into_bytes(), &Limits::default());
+        assert_eq!(views.len(), 1);
     }
 
     #[test]

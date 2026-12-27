@@ -76,11 +76,14 @@ Rough edges (only the ones I've noticed so far, there are probably more):
 - Files over 50 MB are not scanned, which includes many phone videos. Archives also have size limits.
 - 7z, rar, xz, zstd and bzip2 are not opened.
 - Anything it could not open is listed, but **passes unless you use strict mode**.
+- Submodules are listed, not looked inside.
 - UTF-16 text without a byte-order mark, and URL-safe base64, are not decoded.
 - In PDFs only zlib-compressed streams are unpacked, and photos inside documents are only checked where the
   document is a zip.
 - Home paths with common example names (`user`, `alice`, `runner`) or non-Latin account names are not flagged by
   the general rule. Your own home folder still is.
+- Home folders in unusual places, such as `/srv/files/home/<you>`, are not flagged by the general rule either. It
+  knows the common ones, like `/mnt/backup`, `/export` and `/Volumes/<disk>`.
 - File names are checked against your private list only, so a token used as a file name is missed and printed.
 - Private words shorter than 3 characters are ignored.
 - `rebase`, `cherry-pick` and `revert` can create commits without running commit hooks. The push check covers them.

@@ -20,6 +20,8 @@ pub struct Finding {
 pub struct Report {
     /// Set while a commit is being checked, so its findings can name it.
     pub commit: Option<String>,
+    /// Is this a push? What to do about a finding is different once it is committed.
+    pub push: bool,
     pub findings: Vec<Finding>,
     /// Things doxstop could not look inside, with the reason.
     pub skipped: Vec<(String, &'static str)>,
@@ -36,6 +38,25 @@ impl Report {
 
     pub fn blocked(&self, strict: bool) -> bool {
         self.findings.iter().any(|f| f.level == Level::Block) || (strict && !self.skipped.is_empty())
+    }
+
+    /// What to do about whatever is blocking.
+    fn advice(&self) -> Vec<&'static str> {
+        if !self.push {
+            return vec!["Fix and stage again."];
+        }
+        let blocking = || self.findings.iter().filter(|f| f.level == Level::Block);
+        let mut advice = Vec::new();
+        if blocking().any(|f| f.commit.is_some()) {
+            advice.push("Deleting it in a new commit is not enough: rewrite the commit named above, then push again.");
+        }
+        if blocking().any(|f| f.commit.is_none()) {
+            advice.push("Rename the branch, or delete the tag and make it again, then push again.");
+        }
+        if advice.is_empty() {
+            advice.push("Strict mode stopped this push because of what could not be scanned.");
+        }
+        advice
     }
 
     /// Writes to stderr. `redact` hides private words that appear in file names.
@@ -56,13 +77,7 @@ impl Report {
             eprintln!("  skip   {:<24} {}", why, redact(place));
         }
         if self.blocked(strict) {
-            if self.findings.iter().any(|f| f.commit.is_some()) {
-                eprintln!(
-                    "\nDeleting it in a new commit is not enough: rewrite the commit named above, then push again."
-                );
-            } else {
-                eprintln!("\nFix and stage again.");
-            }
+            eprintln!("\n{}", self.advice().join("\n"));
             eprintln!("A false alarm can be allowed in .doxstopallow (see the README).");
         }
     }

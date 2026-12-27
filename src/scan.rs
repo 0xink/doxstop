@@ -196,22 +196,30 @@ impl Scanner {
                 self.report.skipped.push((path.into(), "file too large"));
             } else if meta.is_file() {
                 self.file(path, std::fs::read(file)?);
+            } else {
+                let why = if meta.is_dir() { "submodule" } else { "not a regular file" };
+                self.report.skipped.push((path.into(), why));
             }
         }
         Ok(())
     }
 
-    pub fn message(&mut self, file: &str) -> Result<()> {
+    pub fn message(&mut self, file: &Path) -> Result<()> {
         let text = std::fs::read_to_string(file).context("could not read the commit message")?;
-        // Git strips `#` lines, and `commit -v`'s diff below the scissors line, only from a message written in an
-        // editor. It sets GIT_EDITOR=: for hooks when no editor was opened, as with `commit -m`.
+        // Git strips comment lines, and `commit -v`'s diff below the scissors line, only from a message written
+        // in an editor. It sets GIT_EDITOR=: for hooks when no editor was opened, as with `commit -m`.
         let edited = std::env::var_os("GIT_EDITOR").is_none_or(|e| e != ":");
-        let cleanup = git::run(&["config", "--get", "commit.cleanup"]).unwrap_or_default();
-        let keeps_comments = matches!(cleanup.trim(), "verbatim" | "whitespace" | "scissors");
+        if !edited {
+            self.text("commit message", text.as_bytes());
+            return Ok(());
+        }
+        let comment = git::comment_prefix(&text);
+        let scissors = format!("{comment}{}", git::SCISSORS);
+        let keeps_comments = matches!(git::cleanup_mode().as_str(), "verbatim" | "whitespace" | "scissors");
         let kept: Vec<&str> = text
             .lines()
-            .take_while(|l| !(edited && l.starts_with('#') && l.contains("------------------------ >8")))
-            .filter(|l| !edited || keeps_comments || !l.starts_with('#'))
+            .take_while(|l| *l != scissors)
+            .filter(|l| keeps_comments || !l.starts_with(&comment))
             .collect();
         self.text("commit message", kept.join("\n").as_bytes());
         Ok(())
@@ -219,6 +227,7 @@ impl Scanner {
 
     /// `updates` is what git feeds a pre-push hook: `local_ref local_id remote_ref remote_id` per line.
     pub fn push(&mut self, remote: &str, updates: &str) -> Result<()> {
+        self.report.push = true;
         let mut objects = Objects::open()?;
         for update in updates.lines() {
             let [_, local, remote_ref, remote_id] = update.split_whitespace().collect::<Vec<_>>()[..] else { continue };

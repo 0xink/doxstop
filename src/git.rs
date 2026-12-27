@@ -1,7 +1,10 @@
 //! Talks to the `git` program. Content is read from Git's object store, never from the working folder.
 
 use anyhow::{Context, Result, bail};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// Bigger blobs are reported as not scanned.
@@ -26,8 +29,57 @@ pub fn run_bytes(args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// For a command that prints one path, which need not be valid UTF-8.
+pub fn path(args: &[&str]) -> Result<PathBuf> {
+    let mut out = run_bytes(args)?;
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    Ok(OsString::from_vec(out).into())
+}
+
 pub fn ok(args: &[&str]) -> bool {
     command().args(args).output().is_ok_and(|o| o.status.success())
+}
+
+/// Git writes its comment prefix, then this, above the diff that `commit -v` shows.
+pub const SCISSORS: &str = " ------------------------ >8 ------------------------";
+
+/// What starts a comment line in a commit message being edited.
+pub fn comment_prefix(message: &str) -> String {
+    // two names for one setting: the last one set wins
+    let set = run(&["config", "--get-regexp", r"^core\.comment(char|string)$"]).unwrap_or_default();
+    let prefix = set.lines().last().and_then(|l| l.split_once(' ')).map_or("#", |(_, value)| value);
+    if prefix != "auto" {
+        return prefix.to_string();
+    }
+    // Git picked a character without saying which, but its own notes come last and start with it
+    let notes = message.lines().find(|l| l.ends_with(SCISSORS)).or(message.lines().rfind(|l| !l.is_empty()));
+    let picked = notes.and_then(|l| l.chars().next()).filter(|&c| "#;@!$%^&|:".contains(c));
+    picked.unwrap_or('#').to_string()
+}
+
+/// How the Git command that started this hook will tidy the message.
+pub fn cleanup_mode() -> String {
+    // `--cleanup` is not passed on to hooks, so read it from that command itself (Linux only)
+    let command = format!("/proc/{}/cmdline", std::os::unix::process::parent_id());
+    let command = std::fs::read(command).unwrap_or_default();
+    let command = String::from_utf8_lossy(&command);
+    cleanup_option(command.split('\0'))
+        .unwrap_or_else(|| run(&["config", "--get", "commit.cleanup"]).unwrap_or_default().trim().to_string())
+}
+
+/// The last `--cleanup=mode` or `--cleanup mode`. Git also accepts the option cut short, down to `--cl`.
+fn cleanup_option<'a>(args: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut args = args.take_while(|&a| a != "--");
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        let (name, value) = arg.split_once('=').map_or((arg, None), |(name, value)| (name, Some(value)));
+        if name.starts_with("--cl") && "--cleanup".starts_with(name) {
+            found = value.or_else(|| args.next()).map(str::to_string);
+        }
+    }
+    found
 }
 
 pub struct Change {

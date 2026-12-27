@@ -12,8 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
-      - run: cargo test --locked
       - run: cargo build --release --locked --target "$TARGET"
+      # same profile and target, so the tests drive the binary that gets packaged
+      - run: cargo test --release --locked --target "$TARGET"
       - name: Package
         run: |
           name="doxstop-$GITHUB_REF_NAME-x86_64-linux"

@@ -11,7 +11,7 @@ const MARKER: &str = "# installed by doxstop";
 const SAVED: &str = ".before-doxstop";
 
 fn folder() -> Result<PathBuf> {
-    Ok(PathBuf::from(git::run(&["rev-parse", "--git-path", "hooks"])?.trim_end()))
+    git::path(&["rev-parse", "--git-path", "hooks"])
 }
 
 fn quote(s: &str) -> String {
