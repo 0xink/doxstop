@@ -6,6 +6,8 @@ use serde::Deserialize;
 use std::sync::OnceLock;
 
 const RULES: &str = include_str!("../vendor/gitleaks.toml");
+/// How gitleaks starts a rule for a value that is only recognised by a word near it, such as `api_key = `.
+const NEARBY_WORD: &str = r"[\w.-]{0,50}?";
 
 #[derive(Deserialize)]
 struct Config {
@@ -66,7 +68,11 @@ pub struct Secrets {
     keywords: AhoCorasick,
     keyword_owner: Vec<usize>,
     always: Vec<usize>,
+    /// Rules that match a file by its path alone.
+    path_rules: Vec<(String, Regex)>,
     global: Allow,
+    /// Lockfiles and other people's packages, which are full of checksums.
+    checksum_paths: Vec<Regex>,
 }
 
 /// gitleaks writes Go regexes. Go accepts a lone `{` as a literal; Rust wants it escaped.
@@ -136,9 +142,17 @@ impl Secrets {
         let mut config: Config = toml::from_str(RULES)?;
         // Upstream skips images and documents by name. doxstop looks inside those, so it keeps them.
         config.allowlist.paths.retain(|p| !p.contains("jpe?g") && !p.contains("docx?"));
+        // Nor does it skip the other paths, where only the rules that a checksum can set off are left out.
+        let checksum_paths = std::mem::take(&mut config.allowlist.paths);
+        let mut path_rules = Vec::new();
         let (mut rules, mut words, mut keyword_owner, mut always) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for raw in config.rules {
-            let Some(pattern) = raw.regex else { continue };
+            let Some(pattern) = raw.regex else {
+                if let Some(path) = raw.path {
+                    path_rules.push((raw.id, compile(&path)?));
+                }
+                continue;
+            };
             if raw.keywords.is_empty() {
                 always.push(rules.len());
             }
@@ -162,8 +176,16 @@ impl Secrets {
             keyword_owner,
             always,
             rules,
+            path_rules,
             global: compile_allow(&config.allowlist),
+            checksum_paths: checksum_paths.iter().map(|p| compile(p)).collect::<Result<_, _>>()?,
         })
+    }
+
+    /// Returns the rules that a file breaks by its path, whatever is in it.
+    pub fn find_by_path(&self, path: &str) -> Vec<&str> {
+        let matching = self.path_rules.iter().filter(|(_, regex)| regex.is_match(path.as_bytes()));
+        matching.map(|(id, _)| id.as_str()).collect()
     }
 
     /// Returns (rule id, byte offset) for each secret found.
@@ -173,11 +195,15 @@ impl Secrets {
         for m in self.keywords.find_overlapping_iter(data) {
             wanted[self.keyword_owner[m.pattern().as_usize()]] = true;
         }
+        let has_checksums = self.checksum_paths.iter().any(|r| r.is_match(path.as_bytes()));
         let mut found = Vec::new();
         for (rule, _) in self.rules.iter().zip(&wanted).filter(|(_, w)| **w) {
             if let Some(p) = &rule.path
                 && !compile(p).is_ok_and(|r| r.is_match(path.as_bytes()))
             {
+                continue;
+            }
+            if has_checksums && rule.pattern.contains(NEARBY_WORD) {
                 continue;
             }
             let regex = rule.regex.get_or_init(|| compile(&rule.pattern).expect("vendored rules compile (tested)"));
@@ -188,6 +214,9 @@ impl Secrets {
                     n => c.get(n).unwrap_or(whole),
                 };
                 if rule.entropy.is_some_and(|min| entropy(secret.as_bytes()) <= min) {
+                    continue;
+                }
+                if has_checksums && secret.as_bytes().iter().all(u8::is_ascii_hexdigit) {
                     continue;
                 }
                 let start = data[..secret.start()].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -230,5 +259,32 @@ mod tests {
         let hits = secrets.find(format!("token = \"{token}\"").as_bytes(), "a.py");
         assert!(hits.iter().any(|h| h.0 == "github-pat"), "{hits:?}");
         assert!(secrets.find(b"nothing to see here", "a.py").is_empty());
+    }
+
+    #[test]
+    fn a_token_is_found_in_lockfiles_and_packages() {
+        let token = ["gh", "p_", "x7Kq2mNv9LpR4sTw1YbZ8cDf3GhJ6aQe5UoI"].concat();
+        let secrets = Secrets::load().unwrap();
+        for path in ["package-lock.json", "go.sum", "web/node_modules/a/index.js", ".venv/lib/python3.13/a.py"] {
+            let hits = secrets.find(format!("https://{token}@example.com/").as_bytes(), path);
+            assert!(hits.iter().any(|h| h.0 == "github-pat"), "{path}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn checksums_in_lockfiles_are_not_secrets() {
+        let secrets = Secrets::load().unwrap();
+        let base64 = "q3JvX9sT2mLw8ZkY5bNc7RfH1gPd4VaE6uKi0oQxWnM=";
+        let hex = ["3f9a1c7e5b2d8046f1e3", "9ac57d20b8649e1f7a3c"].concat();
+        let locks = [
+            ("go.sum", format!("github.com/auth0/auth0-go v0.2.3 h1:{base64}")),
+            ("go.sum", format!("github.com/netlify/netlify-go v0.2.3 h1:{base64}")),
+            ("yarn.lock", format!("\"@sourcegraph/a@^1\":\n  resolved \"https://example.com/a.tgz#{hex}\"\n")),
+        ];
+        for (path, text) in locks {
+            // the same text elsewhere is reported, so it is the path that makes the difference
+            assert!(!secrets.find(text.as_bytes(), "notes.txt").is_empty(), "{text}");
+            assert_eq!(secrets.find(text.as_bytes(), path), [], "{text}");
+        }
     }
 }

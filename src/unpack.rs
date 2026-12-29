@@ -4,7 +4,7 @@
 use crate::location::is_media;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
@@ -47,17 +47,28 @@ impl<'a> Unpacker<'a> {
         }
     }
 
-    /// Reads a decompressor's output, giving up (and saying so) rather than growing without bound.
-    fn inflate(&mut self, reader: impl Read, place: &str) -> Option<Vec<u8>> {
+    /// Reads a decompressor's output up to the size limits, and says why if that is not all of it.
+    fn read_capped(&self, reader: impl Read) -> (Vec<u8>, Option<&'static str>) {
         let room = self.limits.entry_bytes.min(self.limits.total_bytes - self.used_bytes);
         let mut out = Vec::new();
         // one byte past the limit tells "exactly full" apart from "too big"
-        if reader.take(room as u64 + 1).read_to_end(&mut out).is_err() {
-            self.skip(place, "damaged, could not unpack");
-            return None;
-        }
-        if out.len() > room {
-            self.skip(place, "too large when unpacked");
+        let result = reader.take(room as u64 + 1).read_to_end(&mut out);
+        let problem = if out.len() > room {
+            out.truncate(room);
+            Some("too large when unpacked")
+        } else if result.is_err() {
+            Some("damaged, could not unpack")
+        } else {
+            None
+        };
+        (out, problem)
+    }
+
+    /// Everything a decompressor gives, or nothing (and a report) if it is damaged or too large.
+    fn inflate(&mut self, reader: impl Read, place: &str) -> Option<Vec<u8>> {
+        let (out, problem) = self.read_capped(reader);
+        if let Some(why) = problem {
+            self.skip(place, why);
             return None;
         }
         self.used_bytes += out.len();
@@ -85,11 +96,7 @@ impl<'a> Unpacker<'a> {
     fn open(&mut self, place: &str, data: &[u8], depth: u8) {
         match Format::of(data) {
             Format::Zip => self.zip(place, data, depth),
-            Format::Gzip => {
-                if let Some(out) = self.inflate(GzDecoder::new(data), place) {
-                    self.add(format!("{place}!gzip"), out, depth);
-                }
-            }
+            Format::Gzip => self.gzip(place, data, depth),
             Format::Tar => self.tar(place, data, depth),
             Format::Png => self.png(place, data, depth),
             Format::Pdf => self.pdf(place, data, depth),
@@ -98,6 +105,17 @@ impl<'a> Unpacker<'a> {
             }
             Format::Other => self.base64(place, data, depth),
         }
+    }
+
+    /// A gzip file can be several joined together, which unpack to one file.
+    fn gzip(&mut self, place: &str, data: &[u8], depth: u8) {
+        let (out, problem) = self.read_capped(MultiGzDecoder::new(data));
+        if let Some(why) = problem {
+            self.skip(place, why);
+        }
+        // junk or a bomb after a good part must not hide that part, so what was read is still checked
+        self.used_bytes += out.len();
+        self.add(format!("{place}!gzip"), out, depth);
     }
 
     fn zip(&mut self, place: &str, data: &[u8], depth: u8) {
@@ -189,11 +207,10 @@ impl<'a> Unpacker<'a> {
 
     fn base64(&mut self, place: &str, data: &[u8], depth: u8) {
         let text = without_notebook_wrapping(place, data);
-        for run in base64_runs(&text) {
+        for out in decoded_base64(&text) {
             if self.used_entries >= self.limits.entries {
                 return self.skip(place, "too many entries");
             }
-            let Some(out) = decode_base64(run) else { continue };
             if self.used_bytes + out.len() > self.limits.total_bytes {
                 self.skip(place, "too large when unpacked");
                 continue;
@@ -252,7 +269,7 @@ fn has_more_inside(place: &str, data: &[u8]) -> bool {
         Format::Png => !compressed_png_text(data).is_empty(),
         Format::Other => {
             let text = without_notebook_wrapping(place, data);
-            base64_runs(&text).any(|run| decode_base64(run).is_some())
+            decoded_base64(&text).next().is_some()
         }
         _ => true,
     }
@@ -291,10 +308,89 @@ fn without_notebook_wrapping<'a>(place: &str, data: &'a [u8]) -> Cow<'a, [u8]> {
     }
 }
 
+fn is_base64(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
 /// Notebook outputs, data URLs and source maps carry base64. Short runs are mostly ordinary words.
 fn base64_runs(text: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let is_b64 = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
-    text.split(move |b| !is_b64(b)).filter(|run| run.len() >= 24)
+    text.split(|b| !is_base64(b)).filter(|run| run.len() >= 24)
+}
+
+/// Wrapped blocks come first, so that their single lines cannot use up the entry limit before them. The single
+/// lines are still needed: a list with one photo on each line looks like a wrapped block too.
+fn decoded_base64(text: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let wrapped = wrapped_blocks(text).filter_map(|block| block.decode(text));
+    wrapped.chain(base64_runs(text).filter_map(decode_base64))
+}
+
+/// Base64 that may go on over several lines, as offsets into the text. A word just before or after can look
+/// like part of it, so there are two places where it could start and two where it could end.
+struct WrappedBlock {
+    /// The first line and the second.
+    starts: [usize; 2],
+    /// The last line and the one before it.
+    ends: [usize; 2],
+}
+
+impl WrappedBlock {
+    fn decode(&self, text: &[u8]) -> Option<Vec<u8>> {
+        for end in self.ends {
+            for start in self.starts {
+                let Some(lines) = text.get(start..end) else { continue };
+                // a single line is decoded on its own anyway, and a list of short words is not base64
+                if !lines.contains(&b'\n') || base64_runs(lines).next().is_none() {
+                    continue;
+                }
+                let joined: Vec<u8> = lines.iter().copied().filter(is_base64).collect();
+                if let Some(out) = decode_base64(&joined) {
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Finds lines of base64 that follow each other. All are equally long, except that the first can start after
+/// other text, such as a YAML key, and the last can be shorter.
+fn wrapped_blocks(text: &[u8]) -> impl Iterator<Item = WrappedBlock> {
+    let mut at = 0;
+    let runs = text.split(|b| !is_base64(b)).map(move |run| {
+        let start = at;
+        at += run.len() + 1;
+        start..start + run.len()
+    });
+    let mut runs = runs.filter(|run| !run.is_empty()).peekable();
+    std::iter::from_fn(move || {
+        let first = runs.next()?;
+        let mut block = WrappedBlock { starts: [first.start; 2], ends: [first.end; 2] };
+        let mut last = first.clone();
+        while let Some(next) = runs.peek().cloned() {
+            let is_second = last == first;
+            let fits = is_second || next.len() <= last.len();
+            let padded = text[last.end - 1] == b'=';
+            if !fits || padded || !is_line_break(&text[last.end..next.start]) {
+                break;
+            }
+            if is_second {
+                block.starts[1] = next.start;
+            }
+            block.ends = [next.end, last.end];
+            // a shorter line ends this block, but it could also be where the next one starts
+            if next.len() < last.len() {
+                break;
+            }
+            last = next;
+            runs.next();
+        }
+        Some(block)
+    })
+}
+
+/// One line break, with any indentation around it.
+fn is_line_break(gap: &[u8]) -> bool {
+    gap.trim_ascii().is_empty() && gap.iter().filter(|&&b| b == b'\n').count() == 1
 }
 
 /// Decodes a run if the result is text or a known format. Checksums and long names also decode, to noise that
@@ -395,6 +491,48 @@ mod tests {
         assert_eq!(skipped[0].1, "nested too deeply");
     }
 
+    #[test]
+    fn every_part_of_a_joined_gzip_is_read() {
+        // the word is cut in two, as it can be when a compressor works in blocks
+        let (views, skipped) = unpack([gzip(b"first nee"), gzip(b"dle last")].concat(), &Limits::default());
+        assert!(views.iter().any(|v| v.place == "f!gzip" && v.data == b"first needle last"));
+        assert_eq!(skipped, []);
+    }
+
+    #[test]
+    fn what_follows_a_good_gzip_part_is_reported_and_does_not_hide_it() {
+        let mut cut_short = gzip(&[7; 4000]);
+        cut_short.truncate(12);
+        for tail in [b"junk".to_vec(), vec![0; 512], cut_short] {
+            let (views, skipped) = unpack([gzip(b"needle"), tail].concat(), &Limits::default());
+            assert!(views.iter().any(|v| v.data == b"needle"));
+            assert_eq!(skipped, [("f".to_string(), "damaged, could not unpack")]);
+        }
+    }
+
+    #[test]
+    fn size_limits_count_all_parts_of_a_joined_gzip() {
+        let parts = [gzip(b"needle"), gzip(&[b' '; 600]), gzip(&[b' '; 600])].concat();
+        for limits in
+            [Limits { entry_bytes: 1000, ..Limits::default() }, Limits { total_bytes: 1000, ..Limits::default() }]
+        {
+            let (views, skipped) = unpack(parts.clone(), &limits);
+            let unpacked = views.iter().find(|v| v.place == "f!gzip").expect("the part that fits is kept");
+            assert!(unpacked.data.starts_with(b"needle"));
+            assert_eq!(unpacked.data.len(), 1000);
+            assert_eq!(skipped, [("f".to_string(), "too large when unpacked")]);
+        }
+    }
+
+    #[test]
+    fn a_decompressor_is_not_read_past_the_limit() {
+        let mut source = Cursor::new(vec![0; 1 << 20]);
+        let limits = Limits { entry_bytes: 1000, ..Limits::default() };
+        let (out, problem) = Unpacker::new(&limits).read_capped(&mut source);
+        assert_eq!((out.len(), problem), (1000, Some("too large when unpacked")));
+        assert_eq!(source.position(), 1001);
+    }
+
     fn png_chunk(kind: &[u8], body: &[u8]) -> Vec<u8> {
         let png = b"\x89PNG\r\n\x1a\n";
         [&png[..], &(body.len() as u32).to_be_bytes(), kind, body, &[0; 4]].concat()
@@ -459,6 +597,92 @@ mod tests {
         assert_eq!(skipped, [("f!base64".to_string(), "xz is not supported")]);
         let (views, _) = unpack(ANY.encode([0xa5; 64]).into_bytes(), &Limits::default());
         assert_eq!(views.len(), 1);
+    }
+
+    /// Not text, and long enough for several lines.
+    fn photo() -> Vec<u8> {
+        [&b"\xff\xd8\xff\xe1"[..], &[0xa5; 200]].concat()
+    }
+
+    fn wrap(data: &[u8], line_break: &str) -> String {
+        let encoded = ANY.encode(data);
+        let lines: Vec<&str> = encoded.as_bytes().chunks(76).map(|l| std::str::from_utf8(l).unwrap()).collect();
+        lines.join(line_break)
+    }
+
+    fn finds(text: &str, data: &[u8]) -> bool {
+        let (views, _) = unpack(text.into(), &Limits::default());
+        views.iter().any(|v| v.place == "f!base64" && v.data == data)
+    }
+
+    #[test]
+    fn base64_wrapped_over_lines_is_joined() {
+        let photo = photo();
+        for line_break in ["\n", "\r\n", "\n    ", "\r\n\t"] {
+            let block = wrap(&photo, line_break);
+            for text in [
+                block.clone(),
+                format!("image: {block}{line_break}next: 1"),
+                format!("image: |{line_break}{block}{line_break}"),
+                // here the word touches the block like one more line of it
+                format!("My photo{line_break}{block}{line_break}Another one"),
+            ] {
+                assert!(finds(&text, &photo), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_after_wrapped_base64_does_not_hide_it() {
+        // fills its last line exactly, so there is no padding to mark the end
+        let note = "a needle in hay ".repeat(8)[..114].to_string();
+        assert!(finds(&format!("{}\nnext: 1", wrap(note.as_bytes(), "\n")), note.as_bytes()));
+    }
+
+    #[test]
+    fn two_wrapped_blocks_in_a_row_are_both_read() {
+        let photo = photo();
+        let other = [&b"GIF89a\xff"[..], &[0x5a; 200]].concat();
+        let text = format!("{}\n{}", wrap(&photo, "\n"), wrap(&other, "\n"));
+        assert!(finds(&text, &photo) && finds(&text, &other));
+        // the first one fills its last line, so only the padding shows where it ends
+        let full = &photo[..113];
+        let text = format!("{}\n{}", wrap(full, "\n"), wrap(&other, "\n"));
+        assert!(finds(&text, full) && finds(&text, &other));
+        // a longer line of something else, straight before
+        let text = format!("{}\n{}", "0123456789abcdef".repeat(8), wrap(&photo, "\n"));
+        assert!(finds(&text, &photo));
+    }
+
+    #[test]
+    fn base64_on_separate_lines_is_still_read_line_by_line() {
+        let photos = [[&b"\xff\xd8\xff\xe1"[..], &[1; 200]].concat(), [&b"\xff\xd8\xff\xe1"[..], &[2; 200]].concat()];
+        let text = photos.each_ref().map(|p| ANY.encode(p)).join("\n");
+        assert!(finds(&text, &photos[0]) && finds(&text, &photos[1]));
+    }
+
+    #[test]
+    fn lines_that_are_not_wrapped_base64_are_left_alone() {
+        let words = "able\nacid\naged\nalso\narea\narmy\naway\nbaby\n".repeat(20);
+        // these would decode to zero bytes, which count as text
+        let letters = "A\n".repeat(100);
+        let checksums = "0123456789abcdef0123456789abcdef01234567\n".repeat(20);
+        // the start of a photo, but in two paragraphs
+        let apart = wrap(&photo(), "\n\n");
+        for text in [words, letters, checksums] {
+            let (views, _) = unpack(text.clone().into(), &Limits::default());
+            assert_eq!(views.len(), 1, "{text:?}");
+        }
+        assert!(!finds(&apart, &photo()));
+    }
+
+    #[test]
+    fn wrapped_base64_at_the_depth_limit_is_reported() {
+        // the first line is too short to be read on its own, and the others are noise
+        let encoded = ANY.encode(photo());
+        let text = format!("image: {}\n{}\n{}", &encoded[..12], &encoded[12..88], &encoded[88..164]);
+        let (_, skipped) = unpack(text.into(), &Limits { depth: 0, ..Limits::default() });
+        assert_eq!(skipped, [("f".to_string(), "nested too deeply")]);
     }
 
     #[test]

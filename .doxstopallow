@@ -1,0 +1,2 @@
+# this gitleaks rule is a fixed string, so it matches itself
+aws-amazon-bedrock-api-key-short-lived vendor/gitleaks.toml

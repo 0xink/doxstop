@@ -1,7 +1,7 @@
 //! Runs every check over files, commit messages and commits.
 
 use crate::git::{self, Change, Objects};
-use crate::location::has_location;
+use crate::location::{has_location, has_unread_exif};
 use crate::personal::{self, Private};
 use crate::report::{Level, Report};
 use crate::secrets::Secrets;
@@ -138,6 +138,12 @@ impl Scanner {
             }
             if has_location(&view.data) {
                 self.flag(Level::Block, "photo-location", &view.place, None);
+            } else if has_unread_exif(&view.data) {
+                self.report.skipped.push((view.place.clone(), "photo metadata not read"));
+            }
+            let by_path: Vec<String> = self.secrets.find_by_path(&view.place).into_iter().map(String::from).collect();
+            for rule in by_path {
+                self.flag(Level::Block, &rule, &view.place, None);
             }
             self.text(&view.place, &view.data);
         }
@@ -205,7 +211,9 @@ impl Scanner {
     }
 
     pub fn message(&mut self, file: &Path) -> Result<()> {
-        let text = std::fs::read_to_string(file).context("could not read the commit message")?;
+        // not always UTF-8: i18n.commitEncoding lets people write messages in another encoding
+        let bytes = std::fs::read(file).context("could not read the commit message")?;
+        let text = String::from_utf8_lossy(&bytes);
         // Git strips comment lines, and `commit -v`'s diff below the scissors line, only from a message written
         // in an editor. It sets GIT_EDITOR=: for hooks when no editor was opened, as with `commit -m`.
         let edited = std::env::var_os("GIT_EDITOR").is_none_or(|e| e != ":");
@@ -253,7 +261,10 @@ impl Scanner {
                 (kind, Some(body)) if kind == "blob" => self.file(remote_ref, body),
                 (kind, _) if kind == "commit" => {
                     let skip_remote = format!("--remotes={remote}");
-                    let mut args = vec!["rev-list", tip.as_str(), "--not", skip_remote.as_str()];
+                    // oldest first: `seen` skips repeats, so a file has to be met in the commit that added it
+                    // before the merge that brought it in
+                    let mut args = vec!["rev-list", "--topo-order", "--reverse"];
+                    args.extend([tip.as_str(), "--not", skip_remote.as_str()]);
                     if git::ok(&["cat-file", "-e", &format!("{remote_id}^{{commit}}")]) {
                         args.push(remote_id);
                     }
@@ -270,12 +281,18 @@ impl Scanner {
     fn commit(&mut self, objects: &mut Objects, id: &str) -> Result<()> {
         self.report.commit = Some(id[..id.len().min(8)].to_string());
         if let Some(body) = objects.read(id)?.1 {
-            // signature blocks are long base64 and say nothing new
-            let mut signature = false;
             let body = String::from_utf8_lossy(&body);
+            let mut in_headers = true;
+            let mut signature = false;
             let kept: Vec<&str> = body
                 .lines()
                 .filter(|l| {
+                    // the first empty line ends the headers, and a message line may look like one
+                    in_headers &= !l.is_empty();
+                    if !in_headers {
+                        return true;
+                    }
+                    // signature blocks are long base64 and say nothing new
                     signature = l.starts_with("gpgsig") || (signature && l.starts_with(' '));
                     !signature && !l.starts_with("tree ") && !l.starts_with("parent ")
                 })

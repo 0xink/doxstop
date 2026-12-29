@@ -79,6 +79,10 @@ fn says(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn printed(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
 /// Assembled at run time so this file contains no home path of its own.
 fn home_path() -> String {
     format!("/{}/quux/notes\n", "home")
@@ -213,6 +217,25 @@ fn an_allow_line_silences_generic_rules_but_not_the_private_list() {
     assert_blocked(&repo.doxstop(&["scan"]), "private-word");
 }
 
+#[test]
+fn a_key_file_is_blocked_by_its_name_once_until_allowed() {
+    let repo = Repo::new();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("inner/b.pfx", zip::write::SimpleFileOptions::default()).unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    // binary, with a zero byte and nothing any other rule would match
+    repo.stage("certs/a.p12", b"\x30\x82\0\xff\n\x30\x82");
+    repo.stage("backup.zip", zip);
+    let output = repo.doxstop(&["scan"]);
+    assert_blocked(&output, "pkcs12-file");
+    assert_eq!(says(&output).matches("certs/a.p12").count(), 1, "{}", says(&output));
+    assert_eq!(says(&output).matches("backup.zip!inner/b.pfx").count(), 1, "{}", says(&output));
+
+    repo.write(".doxstopallow", "pkcs12-file certs/*\npkcs12-file backup.zip\n");
+    let output = repo.doxstop(&["scan"]);
+    assert!(output.status.success(), "{}", says(&output));
+}
+
 /// A minimal EXIF block holding one GPS latitude tag.
 fn gps_exif() -> Vec<u8> {
     [
@@ -254,6 +277,20 @@ fn location_in_jpeg_png_and_webp_is_blocked() {
         repo.stage(name, data);
         assert_blocked(&repo.doxstop(&["scan"]), "photo-location");
     }
+}
+
+#[test]
+fn unreadable_photo_metadata_is_listed_and_fails_only_in_strict_mode() {
+    let repo = Repo::new();
+    repo.stage("plain.jpg", b"\xff\xd8\xff\xd9");
+    let output = repo.doxstop(&["scan", "--strict"]);
+    assert!(output.status.success(), "{}", says(&output));
+
+    repo.stage("broken.jpg", b"\xff\xd8\xff\xe1\0\x10Exif\0\0not exif\xff\xd9");
+    let output = repo.doxstop(&["scan"]);
+    assert!(output.status.success(), "{}", says(&output));
+    assert!(says(&output).contains("photo metadata not read"), "{}", says(&output));
+    assert_eq!(repo.doxstop(&["scan", "--strict"]).status.code(), Some(1));
 }
 
 #[test]
@@ -406,4 +443,76 @@ fn a_repository_whose_path_is_not_utf8_is_checked() {
         let out = commit("add");
         assert!(out.status.success(), "{folder}: {}", says(&out));
     }
+}
+
+#[test]
+fn only_header_lines_of_a_commit_can_escape_the_check() {
+    let person = "dev <1+dev@users.noreply.github.com> 1700000000 +0000";
+    let named = "zorkmid <1+dev@users.noreply.github.com> 1700000000 +0000";
+    let author = format!("author {person}\ncommitter {person}\n");
+    // Git starts each further line of a header with a space, so a blank one is not the end of the headers
+    let signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n zorkmid\n -----END PGP SIGNATURE-----\n";
+    let merged_tag = "mergetag object 0\n type commit\n tag v1\n \n for zorkmid\n";
+    // (headers after the tree, message, whether the push is stopped)
+    let commits = [
+        (format!("{author}{signature}"), "add", false),
+        (format!("{author}{signature}"), "add\n\nfor zorkmid", true),
+        (author.clone(), "add\n\nparent company is zorkmid", true),
+        (author.clone(), "add\n\ntree planted by zorkmid", true),
+        (author.clone(), "add\n\ngpgsig broke for\n zorkmid", true),
+        (format!("{author}{merged_tag}"), "add", true),
+        (format!("author {named}\ncommitter {person}\n"), "add", true),
+        (format!("author {person}\ncommitter {named}\n"), "add", true),
+    ];
+    for (headers, message, stopped) in commits {
+        let repo = Repo::new();
+        with_remote(&repo);
+        repo.doxstop(&["install"]);
+        let tree = printed(&repo.git(&["write-tree"]));
+        repo.write(".git/raw", format!("tree {tree}\n{headers}\n{message}\n"));
+        let commit = printed(&repo.git(&["hash-object", "-t", "commit", "-w", ".git/raw"]));
+        let out = repo.git(&["push", "origin", &format!("{commit}:refs/heads/main")]);
+        assert_eq!(!out.status.success(), stopped, "{headers}\n{message}\n{}", says(&out));
+        assert_eq!(says(&out).contains("private-word"), stopped, "{headers}\n{message}\n{}", says(&out));
+    }
+}
+
+#[test]
+fn push_names_the_commit_that_added_a_file_not_the_merge_that_brought_it_in() {
+    let repo = Repo::new();
+    with_remote(&repo);
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    repo.git(&["switch", "-qc", "side"]);
+    repo.stage("side.txt", home_path());
+    repo.git(&["commit", "-qm", "add"]);
+    let side = printed(&repo.git(&["rev-parse", "HEAD"]));
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["merge", "-q", "--no-ff", "--no-commit", "side"]);
+    // in neither parent, so only the merge itself can be named for it
+    repo.stage("merge.txt", home_path());
+    repo.git(&["commit", "-qm", "merge"]);
+    let merge = printed(&repo.git(&["rev-parse", "HEAD"]));
+    repo.doxstop(&["install"]);
+
+    let out = repo.git(&["push", "origin", "main"]);
+    assert!(!out.status.success(), "{}", says(&out));
+    for (file, commit) in [("side.txt", side), ("merge.txt", merge)] {
+        let report = says(&out);
+        let lines: Vec<&str> = report.lines().filter(|l| l.contains(file)).collect();
+        assert_eq!(lines.len(), 1, "{report}");
+        assert!(lines[0].contains(&format!("(commit {})", &commit[..8])), "{file} {commit}: {report}");
+    }
+}
+
+#[test]
+fn a_message_that_is_not_utf8_can_be_committed_but_is_still_checked() {
+    let repo = Repo::new();
+    repo.doxstop(&["install"]);
+    repo.stage("a.txt", "hello\n");
+    let commit = ["-c", "i18n.commitEncoding=latin1", "commit", "-q", "-F", ".git/message"];
+    repo.write(".git/message", b"caf\xe9 for zorkmid\n");
+    assert_blocked(&repo.git(&commit), "private-word");
+    repo.write(".git/message", b"caf\xe9\n");
+    let out = repo.git(&commit);
+    assert!(out.status.success(), "{}", says(&out));
 }
